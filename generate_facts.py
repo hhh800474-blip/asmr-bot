@@ -541,7 +541,7 @@ def edge_speak(text, voice, mp3, tries=2):
                 return True
         except Exception as e:
             log(f"Edge-TTS تعثر بالمحاولة {k + 1} ({str(e)[:60]})")
-        time.sleep(3)
+        time.sleep(min(30, 4 * (k + 1)))   # ننتظر أطول كل مرة: 4، 8، 12... ثانية
     return False
 
 
@@ -651,14 +651,18 @@ def tts_lines(lines, voice, workdir):
     """الترتيب: Edge (مايكروسوفت) ← Gemini ← Google الاحتياطي"""
     raw = []
     engine = "edge"
-    # Edge لكل الجمل بنفس الصوت. إذا جملة وحدة فشلت ما نخلط أصوات: نروح لـ Gemini للكل
+    # بس قارئ مايكروسوفت. إذا رفض بعد كل المحاولات، الفيديو ما ينصنع وما ينشر شي
+    # (أحسن من فيديو صوته مقطّع). EDGE_ONLY=0 يرجّع Gemini وGoogle كاحتياط
+    edge_only = os.getenv("EDGE_ONLY", "1").strip() != "0"
     edge_ok = True
     for i, text in enumerate(lines):
         mp3 = workdir / f"line{i}.mp3"
-        if not edge_speak(text, voice, mp3, tries=2 if i == 0 else 3):
+        if not edge_speak(text, voice, mp3, tries=6 if edge_only else (2 if i == 0 else 3)):
             edge_ok = False
             break
         raw.append(mp3)
+    if not edge_ok and edge_only:
+        raise RuntimeError("قارئ مايكروسوفت رفض بعد 6 محاولات، ما نصنع فيديو هالمرة حتى ما ينشر صوت سيء")
     if not edge_ok:
         if raw:
             log("Edge وقف بنص الفيديو، نعيد الصوت كله بـ Gemini حتى ما تختلط الأصوات")
