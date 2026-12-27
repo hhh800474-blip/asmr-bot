@@ -300,7 +300,24 @@ def soften_endings(t):
         chars = list(core)
         while chars and chars[-1] in TASHKEEL and chars[-1] != SHADDA:
             chars.pop()
+        # السكون والتنوين بنص الكلمة يخلي القارئ الآلي يوگف ويقطّع، فنشيلهن
+        chars = [c for c in chars if c not in "\u0652\u064B\u064C\u064D"]
         out.append("".join(chars) + tail)
+    return " ".join(out)
+
+
+def keep_light_tashkeel(orig, reviewed):
+    """المراجعة أحياناً تشكّل كل الكلمات فيطلع الكلام متقطع ومتكلف.
+    نخلي التشكيل بس على الكلمات اللي كانت مشكّلة من الأصل أو اللي تبدّلت"""
+    o_words, r_words = orig.split(), reviewed.split()
+    if len(o_words) != len(r_words):
+        return reviewed
+    out = []
+    for o, r in zip(o_words, r_words):
+        if strip_tashkeel(o) == strip_tashkeel(r) and o == strip_tashkeel(o):
+            out.append(strip_tashkeel(r))
+        else:
+            out.append(r)
     return " ".join(out)
 
 
@@ -577,8 +594,8 @@ def silences(path):
     return res
 
 
-def split_by_lines(wav, lines, workdir):
-    """نقسم ملف الصوت الواحد على الجمل: الحدود التقريبية حسب طول كل جملة، ونلصقها بأقرب سكتة"""
+def line_bounds(wav, lines):
+    """حدود كل جملة بملف صوت واحد: تقدير حسب طول الجملة، ونلصقه بأقرب سكتة"""
     total = duration(wav)
     weights = [max(1, len(strip_tashkeel(l))) for l in lines]
     cuts, acc = [], 0
@@ -590,7 +607,32 @@ def split_by_lines(wav, lines, workdir):
     for c in cuts:
         near = [g for g in gaps if abs(g - c) <= 1.2 and (not fixed or g > fixed[-1] + 0.3)]
         fixed.append(min(near, key=lambda g: abs(g - c)) if near else c)
-    bounds = [0.0] + fixed + [total]
+    return [0.0] + fixed + [total]
+
+
+def single_voice(wav, lines, workdir, engine_label):
+    """الصوت كله قطعة وحدة بدون تقطيع (مثل ما قراه القارئ بالضبط).
+    نقسم بس توقيت النص على الشاشة، مو الصوت نفسه، حتى ما ينقص حرف أو تطلع وقفات غريبة"""
+    trimmed = workdir / "voice_trim.wav"
+    subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-i", str(wav), "-af",
+                    "silenceremove=start_periods=1:start_threshold=-45dB:start_silence=0.02,"
+                    "areverse,silenceremove=start_periods=1:start_threshold=-45dB:start_silence=0.05,areverse",
+                    "-ar", "44100", "-ac", "2", str(trimmed)], check=True)
+    bounds = line_bounds(trimmed, lines)
+    total = bounds[-1] + 0.3
+    tempo = min(1.15, max(1.0, total / (MAX_SECONDS - 0.2)))
+    out = workdir / "voice.wav"
+    subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-i", str(trimmed), "-af",
+                    f"atempo={tempo:.3f},apad=pad_dur=0.3", "-ar", "44100", "-ac", "2", str(out)], check=True)
+    durs = [(b - a) / tempo for a, b in zip(bounds, bounds[1:])]
+    durs[-1] = duration(out) - sum(durs[:-1])
+    log(f"الصوت: {engine_label} (قطعة وحدة) | {sum(durs):.1f} ثانية | سرعة {tempo:.2f}")
+    return out, durs
+
+
+def split_by_lines(wav, lines, workdir):
+    """(قديمة) نقسم ملف الصوت الواحد على الجمل"""
+    bounds = line_bounds(wav, lines)
     parts = []
     for i in range(len(lines)):
         p = workdir / f"line{i}.mp3"
@@ -609,22 +651,25 @@ def tts_lines(lines, voice, workdir):
     """الترتيب: Edge (مايكروسوفت) ← Gemini ← Google الاحتياطي"""
     raw = []
     engine = "edge"
-    first = workdir / "line0.mp3"
-    if edge_speak(lines[0], voice, first):
-        raw.append(first)
-        for i, text in enumerate(lines[1:], 1):
-            mp3 = workdir / f"line{i}.mp3"
-            if not edge_speak(text, voice, mp3, tries=3):
-                gtts_speak(text, mp3)
-            raw.append(mp3)
-    else:
+    # Edge لكل الجمل بنفس الصوت. إذا جملة وحدة فشلت ما نخلط أصوات: نروح لـ Gemini للكل
+    edge_ok = True
+    for i, text in enumerate(lines):
+        mp3 = workdir / f"line{i}.mp3"
+        if not edge_speak(text, voice, mp3, tries=2 if i == 0 else 3):
+            edge_ok = False
+            break
+        raw.append(mp3)
+    if not edge_ok:
+        if raw:
+            log("Edge وقف بنص الفيديو، نعيد الصوت كله بـ Gemini حتى ما تختلط الأصوات")
+        raw = []
         female = any(n in voice for n in FEMALE_EDGE)
         pool = GEMINI_FEMALE if female else GEMINI_MALE
         gvoice = pool[sum(map(ord, voice)) % len(pool)]
         full = workdir / "gemini_full.wav"
-        if gemini_tts("\n".join(lines), gvoice, full):
-            engine = "gemini"
-            raw = split_by_lines(full, lines, workdir)
+        # Gemini يقرا العربي بدون تشكيل أحسن، والتشكيل يخليه يوگف على الحروف
+        if gemini_tts("\n".join(strip_tashkeel(l) for l in lines), gvoice, full):
+            return single_voice(full, lines, workdir, f"gemini:{gvoice}")
         else:
             engine = "gtts"
             for i, text in enumerate(lines):
@@ -897,8 +942,8 @@ def main():
     voice_name = pick_voice(history)
     lines = ([script.get("intro_voiced") or script["intro_say"]]
              + [f.get("voiced") or f["say"] for f in script["facts"]])
-    lines = review_pronunciation(lines)
-    lines = [soften_endings(l) for l in lines]
+    reviewed = review_pronunciation(lines)
+    lines = [soften_endings(keep_light_tashkeel(a, b)) for a, b in zip(lines, reviewed)]
     # إذا المراجعة بدّلت كلمة صعبة، نخلي نص الشاشة نفس الكلام المنطوق
     script["intro_say"] = strip_tashkeel(lines[0])
     for f, l in zip(script["facts"], lines[1:]):
@@ -941,8 +986,9 @@ def main():
         if len(durs) > 2:
             k = 2
             short_voice = workdir / "voice_short.wav"
-            subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-i", str(voice), "-t",
-                            f"{sum(durs[:k]):.2f}", str(short_voice)], check=True)
+            cut = sum(durs[:k])
+            subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-i", str(voice), "-t", f"{cut:.2f}",
+                            "-af", f"afade=t=out:st={max(0, cut - 0.15):.2f}:d=0.15", str(short_voice)], check=True)
             build(media[:2] if len(media) >= 2 else media, short_voice, durs[:k], overlays[:k],
                   logo, music, tiktok)
             log("نسخة تيك توك القصيرة جاهزة")
